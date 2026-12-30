@@ -512,35 +512,57 @@ class FarmWorkflow:
             return True
 
     def open_farm(self):
-        """进入农场: 进入农场"""
+        """只有新画面出现农场控件才算进入。更新维护期间点击后可能仍在大厅。"""
         print("\n[FarmWatch / 进入农场] 进入农场...")
 
-        for attempt in range(10):  # 最多尝试10次
+        clicks = 0
+        for attempt in range(10):
             self.screenshot(self.SCREENSHOT_PATH)
 
-            if self.press_first_control(
+            if not self.press_first_control(
                 ("farm.enter",),
                 self.SCREENSHOT_PATH,
-                0.55,
+                0.80,
                 "进入农场",
                 (0.05, 0.60, 0.50, 0.90),
             ):
-                print("  ⏳ 等待40秒...")
-                self.time.sleep(40)
-                self.wait_farm_scene_stable()
-                try:
-                    self.screenshot(self.SCREENSHOT_PATH, archive_label="farm_entry")
-                    print("  ✅ 已确认进入农场后的画面")
-                except ScreenshotCaptureError as exc:
-                    print(f"  ⚠️ 进入农场后的截图失败: {exc}")
-                    if self._is_adb_transport_failure(exc):
-                        return False
+                print(f"  ⏳ 等待5秒... ({attempt+1}/10)")
+                self.time.sleep(5)
+                continue
+
+            clicks += 1
+            try:
+                self.time.sleep(5)
+                self.screenshot(self.SCREENSHOT_PATH)
+                if not self.control_visible("farm.enter", self.SCREENSHOT_PATH, .80):
+                    # 已开始转场，保留原来的 40 秒加载时间，不在加载画面重复点击。
+                    self.time.sleep(35)
+                    self.wait_farm_scene_stable()
+                    self.screenshot(self.SCREENSHOT_PATH)
+            except ScreenshotCaptureError as exc:
+                print(f"  ⚠️ 进入农场后的截图失败: {exc}")
+                return False
+
+            if self.control_visible("farm.enter", self.SCREENSHOT_PATH, .80):
+                print(f"  ⚠️ 点击农场入口后仍在大厅 ({clicks}/3)")
+                if clicks >= 3:
+                    break
+                continue
+            state = self.farm_entry_state()
+            if state == "covered" and self.press_control(
+                "farm.snow_intro", self.SCREENSHOT_PATH, .90, "农场晴雪季介绍"
+            ):
+                self.time.sleep(3)
+                self.screenshot(self.SCREENSHOT_PATH)
+                state = self.farm_entry_state()
+            if state == "ready":
+                self.archive_current("farm_entry")
+                print("  ✅ 已识别农场控件，确认进入农场")
                 return True
+            break
 
-            print(f"  ⏳ 等待5秒... ({attempt+1}/10)")
-            self.time.sleep(5)
-
-        print("  ❌ 连续10次未找到进入农场按钮")
+        self.archive_current("farm_entry_fail")
+        print("  ⚠️ 未能确认进入农场，跳过走位和务农")
         return False
 
     def approach_farm_control(self, max_attempts=3):
@@ -687,10 +709,47 @@ class FarmWorkflow:
         print("  ⏳ 等待移动...")
         self.time.sleep(5)
 
-        # 截图 OCR。新的读取器会在同一次 OCR 中提取作物名称和成熟时间；
-        # 对旧调用/旧截图保留 read_maturity_time() 回退，避免名称区域改版
-        # 或 OCR 临时失败时把“无法识别”误判成“已成熟”。
-        self.screenshot(self.SCREENSHOT_PATH)
+        # 站到树旁时可能尚未选中地块。先原地复查，再仅在农场无遮挡且没有
+        # 地块信息时补走一步。整个过程不重复点击务农，也不增加周期样本。
+        for attempt in range(3):
+            self.screenshot(self.SCREENSHOT_PATH)
+            detected_name, maturity_time, is_mature = self._read_crop_observation(first_water_time)
+            if is_mature or maturity_time or attempt == 2:
+                break
+            if attempt == 0:
+                print("  ⏳ 暂未读到地块时间，原地复查")
+            elif detected_name is None and self.farm_entry_state() == "ready":
+                print("  🚶 未选中地块，向上补走 200ms 再检查")
+                self.move_joystick(90, 200, 200)
+            else:
+                break
+            self.time.sleep(2)
+
+        if detected_name is None:
+            detected_name = self.normalize_crop_name(crop_name)
+        if is_mature:
+            print("  🌾 作物已成熟，无需等待")
+            result = (None, None, None)
+            return (*result, True) if return_status else result
+
+        result = None
+        maturity_dt = None
+        if maturity_time:
+            maturity_dt = self.resolve_maturity_datetime(first_water_time, maturity_time)
+            calculate_kwargs = {"save_if_fresh": save_if_fresh}
+            if cycle_hint is not None:
+                calculate_kwargs["cycle_hint"] = cycle_hint
+            if detected_name is not None:
+                calculate_kwargs["crop_name"] = detected_name
+            result = self.calculate_plant_cycle_and_water_time(
+                first_water_time, maturity_dt, **calculate_kwargs,
+            )
+
+        result_tuple = (maturity_time, result, maturity_dt)
+        return (*result_tuple, False) if return_status else result_tuple
+
+    def _read_crop_observation(self, first_water_time):
+        """只读当前帧，兼容旧版成熟时间区域。"""
         state = None
         try:
             state = self.read_crop_state(
@@ -704,8 +763,6 @@ class FarmWorkflow:
             state = {}
 
         detected_name = self.normalize_crop_name(state.get("crop_name"))
-        if detected_name is None:
-            detected_name = self.normalize_crop_name(crop_name)
 
         maturity_time = state.get("maturity_time")
         is_mature = bool(state.get("is_mature"))
@@ -727,33 +784,7 @@ class FarmWorkflow:
             maturity_time = fallback_time
             is_mature = bool(fallback_mature)
 
-        # 如果作物已成熟（可收获），不需要等待
-        if is_mature:
-            print("  🌾 作物已成熟，无需等待")
-            result = (None, None, None)
-            return (*result, True) if return_status else result
-
-        # 计算浇水计划
-        result = None
-        maturity_dt = None
-
-        if maturity_time:
-            maturity_dt = self.resolve_maturity_datetime(first_water_time, maturity_time)
-
-            # 调用新的浇水计算函数
-            calculate_kwargs = {"save_if_fresh": save_if_fresh}
-            if cycle_hint is not None:
-                calculate_kwargs["cycle_hint"] = cycle_hint
-            if detected_name is not None:
-                calculate_kwargs["crop_name"] = detected_name
-            result = self.calculate_plant_cycle_and_water_time(
-                first_water_time,
-                maturity_dt,
-                **calculate_kwargs,
-            )
-
-        result_tuple = (maturity_time, result, maturity_dt)
-        return (*result_tuple, False) if return_status else result_tuple
+        return detected_name, maturity_time, is_mature
 
     def _exit_game_for_wait(self):
         print("  🛑 退出王者荣耀...")
@@ -1074,7 +1105,19 @@ class FarmWorkflow:
 
             # 进入农场: 进入农场
             if not self.open_farm():
-                print("\n⚠️ 进入农场失败，重新开始...")
+                # 入口在维护期间仍可见，未进场不计作务农点击失败，也不生成作物计划。
+                self._exit_game_for_wait()
+                if self.max_rounds is not None and round_num >= self.max_rounds:
+                    return 1
+                retry_at = self.datetime.now() + timedelta(minutes=15)
+                if self._pending_target_time is not None and self._pending_target_time < retry_at:
+                    # 下次唤醒已晚于原目标，不能把过期目标写成无效的重启计划。
+                    self._pending_target_time = None
+                    self._pending_target_is_absolute = False
+                print("\n⚠️ 未进入农场，15 分钟后重试")
+                if not self.wait_for_next_round(retry_at):
+                    return 1
+                self.wake_screen()
                 continue
 
             # 只有定位成功才等待并点击；定位内部已经执行有界复原重试。

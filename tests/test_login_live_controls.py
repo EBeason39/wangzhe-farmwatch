@@ -36,6 +36,22 @@ class LiveLoginControlTests(unittest.TestCase):
         with patch.object(self.app, '_read_image', return_value=frame):
             self.assertIsNone(self.app.locate_login_control('account.android', 'wrong-row.png'))
 
+    def test_version_agreement_clicks_only_accept_and_can_go_straight_to_start(self):
+        def word(label, x, y):
+            return ([[x-25, y-12], [x+25, y-12], [x+25, y+12], [x-25, y+12]], label, .99)
+
+        for title in ('游戏许可及服务协议和王者荣耀隐私保护指引', '游戏许可及服务协议'):
+            words = [word(title, 570, 146), word('拒绝', 516, 546), word('同意', 764, 546)]
+            with self.subTest(title=title), \
+                 patch.object(self.app, 'screenshot'), \
+                 patch.object(self.app, '_read_image', return_value=cv2.imread(str(self.fixture))), \
+                 patch.object(self.app, 'get_ocr') as ocr, \
+                 patch.object(self.app, 'locate_start_control', side_effect=[None, {'x': 640, 'y': 558}]), \
+                 patch.object(self.app, 'tap') as tap:
+                ocr.return_value.return_value = (words, None)
+                self.assertTrue(self.app.ensure_account_ready())
+                tap.assert_called_once_with(764, 546, '隐私协议同意')
+
     def test_privacy_transition_uses_real_occluded_login_screen(self):
         state = {'page': 'privacy'}
         clock = {'now': 0.0}

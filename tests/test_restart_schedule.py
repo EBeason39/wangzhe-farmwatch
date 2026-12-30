@@ -154,6 +154,36 @@ class ResumeBootstrapTests(unittest.TestCase):
         self.assertEqual(self.app._pending_target_time, TARGET)
         self.assertTrue(self.app._pending_target_is_absolute)
 
+    def test_entry_failure_schedules_retry_instead_of_attempting_farm_actions(self):
+        self.app._resume_wake_time = None
+        for now in (TARGET - timedelta(minutes=30), TARGET + timedelta(minutes=1)):
+            with self.subTest(now=now), ExitStack() as stack, redirect_stdout(StringIO()):
+                self.app.datetime = SimpleNamespace(now=lambda: now)
+                self.app._pending_target_time = TARGET
+                self.app._pending_target_is_absolute = True
+                for name, value in {
+                    "ensure_emulator_running": True, "check_adb_connection": True,
+                    "detect_resolution": (1280, 720), "launch_game": True,
+                    "wait_for_game_update": True, "ensure_account_ready": True,
+                    "enter_game": True, "open_farm": False,
+                }.items():
+                    stack.enter_context(patch.object(self.app, name, return_value=value))
+                for name in ("report_device_state", "dismiss_startup_overlays", "dismiss_lobby_overlays"):
+                    stack.enter_context(patch.object(self.app, name))
+                exit_game = stack.enter_context(patch.object(self.app, "_exit_game_for_wait"))
+                wait = stack.enter_context(patch.object(self.app, "wait_for_next_round", return_value=False))
+                actions = [stack.enter_context(patch.object(self.app, name)) for name in (
+                    "approach_farm_control", "perform_farm_action", "schedule_next_round", "notify_round"
+                )]
+                self.assertEqual(self.app.main(), 1)
+                exit_game.assert_called_once()
+                retry = now + timedelta(minutes=15)
+                wait.assert_called_once_with(retry)
+                for action in actions:
+                    action.assert_not_called()
+                self.assertEqual(self.app._pending_target_time, TARGET if TARGET >= retry else None)
+                self.assertEqual(self.app._pending_target_is_absolute, TARGET >= retry)
+
     def test_waiting_status_persists_both_wake_and_target(self):
         self.app.datetime = SimpleNamespace(now=lambda: WAKE-timedelta(hours=1))
         self.app.status_callback = Mock()

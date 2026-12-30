@@ -339,6 +339,40 @@ class MaturityDatetimeTests(unittest.TestCase):
 
         self.assertEqual(result, (None, None, None, False))
 
+    def test_missing_plot_rechecks_before_one_short_move_and_plans_only_once(self):
+        now = datetime(2026, 12, 29, 20, 11, 19)
+        missing = (None, None, False)
+        found = ("荔枝", (9, 49, 1), False)
+        for observations, scene, moves, planned in (
+            ([missing, found], "ready", 1, True),
+            ([missing, missing, found], "ready", 2, True),
+            ([missing, missing], "covered", 1, False),
+            ([missing, missing], "unknown", 1, False),
+            ([missing, missing, missing], "ready", 2, False),
+        ):
+            instance = make_app()
+            with (
+                self.subTest(scene=scene, observations=observations),
+                patch.object(instance, "screenshot") as capture,
+                patch.object(instance, "move_joystick") as move,
+                patch.object(instance.time, "sleep"),
+                patch.object(instance, "_read_crop_observation", side_effect=observations),
+                patch.object(instance, "farm_entry_state", return_value=scene),
+                patch.object(instance, "calculate_plant_cycle_and_water_time") as calculate,
+                patch.object(instance, "perform_farm_action") as click,
+            ):
+                instance.inspect_crop(now, save_if_fresh=True)
+            self.assertEqual(capture.call_count, len(observations))
+            self.assertEqual(move.call_count, moves)
+            if moves == 2:
+                move.assert_called_with(90, 200, 200)
+            click.assert_not_called()
+            if planned:
+                calculate.assert_called_once_with(
+                    now, datetime(2026, 12, 30, 9, 49), save_if_fresh=True, crop_name="荔枝")
+            else:
+                calculate.assert_not_called()
+
     def test_crop_observation_passes_current_cycle_hint(self):
         first_water_time = datetime(2026, 7, 23, 1, 43, 7)
         parsed_time = (20, 16, 0)

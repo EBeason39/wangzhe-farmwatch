@@ -486,7 +486,7 @@ class FarmEntryScreenshotTests(unittest.TestCase):
 
         def record_screenshot(path, *, archive_label="capture"):
             events.append(("screenshot", archive_label))
-            if archive_label == "farm_entry" and farm_entry_error is not None:
+            if events[-2:-1] == [("screenshot", "scene_stable")] and farm_entry_error is not None:
                 raise farm_entry_error
             return Path(path)
 
@@ -510,6 +510,9 @@ class FarmEntryScreenshotTests(unittest.TestCase):
                 side_effect=record_click,
             ),
             patch.object(app.time, "sleep", side_effect=record_sleep),
+            patch.object(app, "control_visible", return_value=False),
+            patch.object(app, "farm_entry_state", return_value="ready"),
+            patch.object(app, "archive_current", side_effect=lambda label: events.append(("archive", label))),
             # 稳定检测读不到帧时会立即跳过，保证事件序列确定
             patch.object(app.cv2, "imread", return_value=None),
             redirect_stdout(output),
@@ -527,12 +530,14 @@ class FarmEntryScreenshotTests(unittest.TestCase):
             [
                 ("screenshot", "capture"),
                 ("press_first_control",),
-                ("sleep", 40),
+                ("sleep", 5),
+                ("screenshot", "capture"),
+                ("sleep", 35),
                 ("screenshot", "scene_stable"),
-                ("screenshot", "farm_entry"),
+                ("screenshot", "capture"),
+                ("archive", "farm_entry"),
             ],
         )
-        self.assertNotIn(("sleep", 5), events)
 
     def test_second_success_adds_one_post_wait_farm_entry_capture(self):
         result, events, _ = self._run_farm_entry([False, True])
@@ -546,18 +551,21 @@ class FarmEntryScreenshotTests(unittest.TestCase):
                 ("sleep", 5),
                 ("screenshot", "capture"),
                 ("press_first_control",),
-                ("sleep", 40),
+                ("sleep", 5),
+                ("screenshot", "capture"),
+                ("sleep", 35),
                 ("screenshot", "scene_stable"),
-                ("screenshot", "farm_entry"),
+                ("screenshot", "capture"),
+                ("archive", "farm_entry"),
             ],
         )
         self.assertEqual(
             [event[1] for event in events if event[0] == "screenshot"],
-            ["capture", "capture", "scene_stable", "farm_entry"],
+            ["capture", "capture", "capture", "scene_stable", "capture"],
         )
         self.assertEqual(
             [event[1] for event in events if event[0] == "sleep"],
-            [5, 40],
+            [5, 5, 35],
         )
 
     def test_ten_failures_keep_capture_and_five_second_retry_behavior(self):
@@ -573,7 +581,7 @@ class FarmEntryScreenshotTests(unittest.TestCase):
                     ("sleep", 5),
                 ]
             )
-        self.assertEqual(events, expected_events)
+        self.assertEqual(events, expected_events + [("archive", "farm_entry_fail")])
         self.assertEqual(
             [event[1] for event in events if event[0] == "screenshot"],
             ["capture"] * 10,
@@ -583,7 +591,7 @@ class FarmEntryScreenshotTests(unittest.TestCase):
             [5] * 10,
         )
 
-    def test_post_wait_capture_failure_warns_but_keeps_success(self):
+    def test_post_wait_capture_failure_never_confirms_a_stale_frame(self):
         error = app.ScreenshotCaptureError("post-wait capture failed")
 
         result, events, output = self._run_farm_entry(
@@ -591,16 +599,18 @@ class FarmEntryScreenshotTests(unittest.TestCase):
             farm_entry_error=error,
         )
 
-        self.assertTrue(result)
+        self.assertFalse(result)
         self.assertIn("进入农场后的截图失败", output)
         self.assertEqual(
             events,
             [
                 ("screenshot", "capture"),
                 ("press_first_control",),
-                ("sleep", 40),
+                ("sleep", 5),
+                ("screenshot", "capture"),
+                ("sleep", 35),
                 ("screenshot", "scene_stable"),
-                ("screenshot", "farm_entry"),
+                ("screenshot", "capture"),
             ],
         )
         self.assertEqual(

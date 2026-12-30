@@ -563,6 +563,19 @@ class Recognition:
             return match
         return None
 
+    def farm_entry_state(self):
+        """归位图标在弹窗背后仍然匹配，需核对图标亮度再允许走位。"""
+        reset = self.locate_control("farm.reset", self.SCREENSHOT_PATH, .70)
+        if reset is None:
+            return "ready" if self.locate_farm_action(self.SCREENSHOT_PATH) else "unknown"
+        frame = self._read_image(self.SCREENSHOT_PATH)
+        if frame is None:
+            return "unknown"
+        x, y = reset["x"], reset["y"]
+        icon = frame[y-16:y+16, x-17:x+18]
+        # 正常图标亮部约为 190，活动遮罩下约为 40。模板相关性不反映这种差异。
+        return "covered" if self.np.percentile(icon, 95) < 100 else "ready"
+
     def locate_farm_action(self, screenshot_path=None):
         """Find the one-click button while rejecting scene-text false matches."""
         if screenshot_path is None:

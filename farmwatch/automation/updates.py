@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import json
 import xml.etree.ElementTree as ET
-import cv2
+from farmwatch.vision.controls import FRAME_SIZE
 
 
 class GameUpdates:
@@ -71,20 +71,39 @@ class GameUpdates:
         }
 
     def read_game_update_screen_progress(self, screenshot_path=None):
-        """OCR fallback for the launcher's bottom resource-update progress bar."""
+        """Read the launcher's progress bar and version prompt from the same frame."""
         path = screenshot_path or self.SCREENSHOT_PATH
-        img = cv2.imread(path)
-        if img is None:
+        img = self._read_image(path)
+        if img is None or img.shape[:2] != FRAME_SIZE[::-1]:
             return None
 
         h, w = img.shape[:2]
-        roi = img[int(h * 0.84):, :]
+        top = 565  # 包含启动器底部的两个版本选择按钮和进度栏
+        roi = img[top:, :]
         try:
-            result, _ = self.get_ocr()(roi)
+            result, _ = self.get_ocr()(roi, use_cls=False)
         except Exception:
             return None
 
-        text = " ".join(line[1] for line in result) if result else ""
+        lines = [(re.sub(r"\s+", "", text), box) for box, text, score in result or []
+                 if float(score) >= .80]
+        text = " ".join(label for label, _ in lines)
+        # 不停机更新时没有进度条，旧版资源清单也可能已经完成。
+        if "发现新版本" in text and "更新至最新版本" in text:
+            buttons = []
+            skip = False
+            for label, box in lines:
+                x = sum(point[0] for point in box) / len(box)
+                y = top + sum(point[1] for point in box) / len(box)
+                if not .81 <= y / h <= .90:
+                    continue
+                if label in {"跳过，开始游戏", "跳过,开始游戏"} and .30 <= x / w <= .49:
+                    skip = True
+                if label == "更新" and .53 <= x / w <= .68:
+                    buttons.append((round(x), round(y)))
+            return {"updating": True, "percent": None, "text": text,
+                    "version_prompt": True,
+                    "button": buttons[0] if skip and len(buttons) == 1 else None}
         markers = (
             "游戏资源检查",
             "游戏安装包检查",
@@ -93,6 +112,7 @@ class GameUpdates:
             "下载资源包",
             "正在为您下载资源",
             "正在为您下载安装包资源",
+            "正在为您安装资源包",
             "预计剩余时间",
         )
         if not any(marker in text for marker in markers):
@@ -128,93 +148,90 @@ class GameUpdates:
         return x1, y1, x2, y2
 
     def handle_android_update_dialog(self):
-        """Confirm Android's package-install update dialog when it appears.
-
-        The dialog is rendered by the system rather than the game canvas, so
-        accessibility XML is more reliable than OCR.  We require the exact
-        question text before looking for the right-hand confirmation button.
-        """
+        """仅在 Android 安装程序中确认王者荣耀更新，安装成功后重新打开游戏。"""
         xml_text = self._read_android_ui_xml()
         if not xml_text:
             return False
-        normalized_xml = re.sub(r"\s+", "", xml_text)
-        if "要更新此应用吗" not in normalized_xml:
-            return False
-
         try:
             root = ET.fromstring(xml_text)
         except ET.ParseError:
             return False
 
+        nodes = [node for node in root.iter() if node.get("package") in
+                 {"com.android.packageinstaller", "com.google.android.packageinstaller"}]
+        if not any(node.get("text") == "王者荣耀" for node in nodes):
+            return False
+        installed = any(node.get("resource-id", "").endswith(":id/install_success")
+                        for node in nodes)
+        if not installed and not any("要更新此应用吗" in node.get("text", "") for node in nodes):
+            return False
+
         candidates = []
-        for node in root.iter():
+        for node in nodes:
             text = re.sub(r"\s+", "", str(node.attrib.get("text", "")))
-            if text not in {"更新", "立即更新", "安装", "继续安装"}:
+            if installed:
+                if text != "打开" or node.get("resource-id") != "android:id/button1":
+                    continue
+            elif text not in {"更新", "立即更新", "安装", "继续安装"}:
                 continue
             bounds = self._parse_ui_node_bounds(node.attrib.get("bounds"))
             if not bounds:
                 continue
             x1, y1, x2, y2 = bounds
-            # System dialogs place buttons in the lower half; rightmost is 确认.
             center = ((x1 + x2) // 2, (y1 + y2) // 2)
-            if center[1] < 200:
+            if not (640 <= center[0] < 1280 and 360 <= center[1] < 720):
                 continue
-            candidates.append((center, x2))
+            candidates.append(center)
 
-        if not candidates:
+        if len(candidates) != 1:
             return False
 
-        (x, y), _right_edge = max(candidates, key=lambda item: item[1])
-        self.tap(int(x), int(y), "确认系统更新")
+        self.tap(*candidates[0], "更新后打开王者荣耀" if installed else "确认系统更新")
         return True
 
     def handle_game_update_prompt(self):
-        """Click the launcher's mandatory update confirmation when present.
-
-        The update announcement contains both ``退出`` and ``更新`` buttons.  We
-        only click when the prompt text is present, keep the button ROI away from
-        announcement prose, and prefer the right-hand exact ``更新`` button.
-        """
-        self.screenshot(self.SCREENSHOT_PATH)
-        img = cv2.imread(self.SCREENSHOT_PATH)
-        if img is None:
+        """核对同一张启动截图中的更新或重启正文与按钮。"""
+        img = self._read_image(self.SCREENSHOT_PATH)
+        if img is None or img.shape[:2] != FRAME_SIZE[::-1]:
             return False
 
         try:
-            result, _ = self.get_ocr()(img)
+            result, _ = self.get_ocr()(img, use_cls=False)
         except Exception:
             return False
         if not result:
             return False
 
-        lines = [(line[1], line[0]) for line in result]
+        lines = [(re.sub(r"\s+", "", text), box) for box, text, score in result
+                 if float(score) >= .85]
+        restart = any(text.replace(",", "，") == "游戏资源更新完毕，点击确定将为您自动重启游戏"
+                      for text, _ in lines)
         prompt = any(
             "全新版本已发布" in text or "请更新后进入游戏" in text
             for text, _ in lines
         )
-        if not prompt:
+        if not (prompt or restart):
             return False
 
         h, w = img.shape[:2]
         candidates = []
         for text, box in lines:
-            normalized = re.sub(r"\s+", "", str(text))
-            if normalized not in {"更新", "立即更新"}:
-                continue
             xs = [point[0] for point in box]
             ys = [point[1] for point in box]
             cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
             # The confirmation button is in the dialog body, not the bottom
             # resource progress bar or the announcement headline.
-            if 0.35 <= cx / w <= 0.90 and 0.45 <= cy / h <= 0.95:
+            if restart:
+                if text == "确定" and .43 <= cx / w <= .57 and .66 <= cy / h <= .76:
+                    candidates.append((cx, cy))
+            elif text in {"更新", "立即更新"} and 0.50 <= cx / w <= 0.90 and 0.45 <= cy / h <= 0.95:
                 candidates.append((cx, cy))
 
-        if not candidates:
+        if len(candidates) != 1:
             return False
 
-        # The right-hand candidate is 更新; 退出 is to its left.
-        x, y = max(candidates, key=lambda item: item[0])
-        self.tap(int(x), int(y), "确认更新")
+        x, y = candidates[0]
+        self.tap(int(x), int(y), "更新后重启游戏" if restart else "确认更新")
         return True
 
     def wait_for_game_update(self,
@@ -233,7 +250,6 @@ class GameUpdates:
         deadline = monotonic_func() + timeout_minutes * 60
         clean_reads = 0
         system_seen_updating = False
-        clean_reads_needed = 2
         last_report = ""
 
         print("\n[FarmWatch / 资源更新] 检测游戏资源更新...")
@@ -244,16 +260,32 @@ class GameUpdates:
                 return False
 
             if self.handle_android_update_dialog():
-                print("  👆 已确认 Android 系统更新")
+                clean_reads = 0
+                system_seen_updating = True
                 sleep_func(min(5, max(0.1, deadline - monotonic_func())))
                 continue
 
             state = self.read_game_update_system_state()
 
-            # Screen evidence wins during a second update phase (for example the
-            # APK/package phase after resource diffs), because the resource JSON
-            # can remain from the previous phase.
+            # 上轮农场截图和上阶段的资源清单都可能已过期，优先检查当前画面。
+            self.screenshot(self.SCREENSHOT_PATH)
             screen_progress = self.read_game_update_screen_progress()
+            if screen_progress and screen_progress.get("version_prompt"):
+                clean_reads = 0
+                system_seen_updating = True
+                button = screen_progress["button"]
+                if button:
+                    self.tap(*button, "确认游戏版本更新")
+                else:
+                    print("  ⚠️ 发现游戏新版本，尚未确认更新按钮，等待复查")
+                sleep_func(min(5, max(0.1, deadline - monotonic_func())))
+                continue
+            # 安装完成后的重启提示可能已无进度文字或资源清单。
+            if self.handle_game_update_prompt():
+                clean_reads = 0
+                system_seen_updating = True
+                sleep_func(min(5, max(0.1, deadline - monotonic_func())))
+                continue
             if screen_progress is not None:
                 clean_reads = 0
                 system_seen_updating = True
@@ -266,11 +298,7 @@ class GameUpdates:
                 if report != last_report:
                     print(report)
                     last_report = report
-                if self.handle_game_update_prompt():
-                    print("  👆 已点击更新确认")
-                    sleep_func(min(5, max(0.1, deadline - monotonic_func())))
-                else:
-                    sleep_func(min(poll_interval, max(0.1, deadline - monotonic_func())))
+                sleep_func(min(poll_interval, max(0.1, deadline - monotonic_func())))
                 continue
 
             if state is not None:
@@ -290,10 +318,6 @@ class GameUpdates:
                 if report != last_report:
                     print(report)
                     last_report = report
-                if self.handle_game_update_prompt():
-                    print("  👆 已点击更新确认")
-                    sleep_func(min(5, max(0.1, deadline - monotonic_func())))
-                    continue
             else:
                 clean_reads += 1
                 # Once ADB proved an update was running, don't proceed merely
